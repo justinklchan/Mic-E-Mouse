@@ -1,0 +1,19 @@
+# Model weights (too large for GitHub)
+models/
+
+# Build artifacts
+build/
+*.o
+
+# Generated outputs
+out/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Conda env
+*.egg-info/
+dist/

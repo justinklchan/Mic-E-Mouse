@@ -12,6 +12,7 @@ Each SYN_REPORT boundary produces one (dx, dy) sample — (0, 0) when still.
 Run with:  sudo python3 spectrogram_event.py
 """
 
+import queue
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from collections import deque
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
+import sounddevice as sd
 from scipy.signal import spectrogram as stft
 
 # ── configuration ─────────────────────────────────────────────────────────────
@@ -31,6 +33,7 @@ NPERSEG      = 512
 NOVERLAP     = 448
 UPDATE_MS    = 80
 RATE_INTERVAL = 1.0   # seconds between sampling-rate reports
+AUDIO_GAIN    = 20.0  # amplify tiny mouse jitter to audible level
 
 MOUSE_CONFIGS = {
     0: ("Razer Viper 8KHz",   8000, '"Razer Razer Viper 8KHz"'),
@@ -64,6 +67,7 @@ def find_event_device(grep_name: str) -> str:
 
 def _reader(path: str,
             buf_x: deque, buf_y: deque,
+            audio_q: queue.Queue,
             lock: threading.Lock,
             stop: threading.Event) -> None:
     try:
@@ -91,6 +95,19 @@ def _reader(path: str,
                     with lock:
                         buf_x.append(float(dx))
                         buf_y.append(float(dy))
+
+                    sample = (
+                        float(np.clip(dx * AUDIO_GAIN / 127.0, -1.0, 1.0)),
+                        float(np.clip(dy * AUDIO_GAIN / 127.0, -1.0, 1.0)),
+                    )
+                    try:
+                        audio_q.put_nowait(sample)
+                    except queue.Full:
+                        try:
+                            audio_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        audio_q.put_nowait(sample)
 
                     count += 1
                     now = time.monotonic()
@@ -141,13 +158,50 @@ def main() -> None:
     print(f"Using device: {device}  [{label}  fs={fs} Hz]")
 
     window_n = fs * WINDOW_SECS
-    buf_x = deque(np.zeros(window_n), maxlen=window_n)
-    buf_y = deque(np.zeros(window_n), maxlen=window_n)
-    lock  = threading.Lock()
-    stop  = threading.Event()
+    buf_x   = deque(np.zeros(window_n), maxlen=window_n)
+    buf_y   = deque(np.zeros(window_n), maxlen=window_n)
+    audio_q = queue.Queue(maxsize=fs * 2)
+    lock    = threading.Lock()
+    stop    = threading.Event()
+
+    # find a sample rate ALSA will accept, then upsample mouse→audio
+    audio_rate = None
+    for rate in (48000, 44100, 22050, 16000):
+        try:
+            probe = sd.OutputStream(samplerate=rate, channels=2, dtype="float32")
+            probe.close()
+            audio_rate = rate
+            break
+        except sd.PortAudioError:
+            continue
+    if audio_rate is None:
+        print("Warning: no supported audio rate found — running without audio.")
+        audio_rate = fs
+
+    _state = {"phase": 0.0, "last": (0.0, 0.0)}
+    _phase_inc = fs / audio_rate
+
+    def _audio_callback(outdata, frames, _time, _status):
+        for i in range(frames):
+            _state["phase"] += _phase_inc
+            while _state["phase"] >= 1.0:
+                try:
+                    _state["last"] = audio_q.get_nowait()
+                except queue.Empty:
+                    pass
+                _state["phase"] -= 1.0
+            outdata[i, 0] = _state["last"][0]   # left  = X axis
+            outdata[i, 1] = _state["last"][1]   # right = Y axis
+
+    audio_stream = sd.OutputStream(
+        samplerate=audio_rate, channels=2, dtype="float32",
+        callback=_audio_callback, blocksize=256,
+    )
+    audio_stream.start()
+    print(f"Audio output: {audio_rate} Hz (upsampled from {fs} Hz)")
 
     reader = threading.Thread(
-        target=_reader, args=(device, buf_x, buf_y, lock, stop), daemon=True
+        target=_reader, args=(device, buf_x, buf_y, audio_q, lock, stop), daemon=True
     )
     reader.start()
 
@@ -239,6 +293,8 @@ def main() -> None:
         plt.show()
     finally:
         stop.set()
+        audio_stream.stop()
+        audio_stream.close()
 
 
 if __name__ == "__main__":
